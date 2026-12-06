@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Control VoiceMode local services.
 # Usage: ./voice.sh {start|stop|restart|status|logs [whisper|kokoro]|test|update|uninstall}
+#        ./voice.sh whisper [on|off]   (flip if omitted)  — speech input for /talk-*
+#        ./voice.sh kokoro  [on|off]   (flip if omitted)  — voice output for /talk-*
+# Switch state: ~/.voicemode/talk.state. These run in the shell: no model tokens.
 set -uo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 SERVICES=(whisper kokoro)
@@ -41,5 +44,18 @@ case "${1:-status}" in
     rm -rf "$HOME/.voicemode/services"
     command -v claude >/dev/null && claude plugin uninstall voicemode@voicemode || true
     uv tool uninstall voice-mode ;;
-  *) sed -n 2,3p "$0"; exit 1 ;;
+  whisper|kokoro)
+    key=$(echo "$1" | tr a-z A-Z); f="$HOME/.voicemode/talk.state"
+    mkdir -p "$(dirname "$f")"; [ -f "$f" ] || printf 'WHISPER=off\nKOKORO=on\n' > "$f"
+    cur=$(sed -n "s/^${key}=//p" "$f"); new="${2:-}"
+    if [[ "$new" != on && "$new" != off ]]; then [[ "$cur" == on ]] && new=off || new=on; fi
+    sed -i "s/^${key}=.*/${key}=${new}/" "$f"
+    if [[ "$key" == WHISPER ]]; then
+      [[ $new == on ]] && echo "Whisper is on. Turn /voice off. /talk-* runs speech to speech." \
+                       || echo "Whisper is off. Turn /voice on. /talk-* uses built-in /voice."
+    else
+      [[ $new == on ]] && echo "Kokoro is on. Replies will be read aloud." \
+                       || echo "Kokoro is off. Replies will be text only."
+    fi ;;
+  *) sed -n 2,6p "$0"; exit 1 ;;
 esac
