@@ -1,25 +1,51 @@
 #!/usr/bin/env bash
-# main — VoiceMode local services: Whisper (speech-to-text, :2022) and Kokoro (text-to-speech, :8880).
+# main — VoiceMode local services, started on demand (nothing runs at boot):
+#   whisper  speech-to-text   :2022
+#   kokoro   text-to-speech   :8880
+#   edge     Edge TTS (Arabic voices, Docker, edge/) :5050
 #
 # Usage:
-#   ./main install [--model base|small|medium|large-v3-turbo] [--lang auto|en|ar|...]
-#   ./main start | stop | restart | status
-#   ./main logs [whisper|kokoro]
+#   ./main install   [--model base|small|medium|large-v3-turbo] [--lang auto|en|ar|...] [--no-edge]
+#   ./main start     [whisper|kokoro|edge ...]     start the named services (default: all)
+#   ./main stop      [whisper|kokoro|edge ...]
+#   ./main restart   [whisper|kokoro|edge ...]
+#   ./main status                                  up/down for each service
+#   ./main check     whisper|kokoro|edge           exit 0 if the service is up (used by ./chat)
+#   ./main logs      [whisper|kokoro]
+#   ./main uninstall [whisper|kokoro|edge ...] [-y]  remove the programs (keeps models and settings)
+#   ./main purge     [-y]                          uninstall all, then delete ~/.voicemode and the CLI (asks first)
 #
+# ./chat starts the services it needs and stops them when it exits.
+# /talk-* commands need whisper and kokoro running: run ./main start first.
 # Claude Code plugin and commands: ./voice-plugin    Voice chat: ./chat
 set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
 export PATH="$HOME/.local/bin:$PATH"
-SERVICES=(whisper kokoro)
+source "$HERE/lib/common.sh"
+SERVICES=(whisper kokoro edge)
 ENV_FILE="$HOME/.voicemode/voicemode.env"
+COMPOSE=(docker compose -f "$HERE/edge/docker-compose.yml")
+CURRENT=""  # service being started, for Ctrl+C
 
-step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
-ok()   { printf '   \033[32m✓\033[0m %s\n' "$*"; }
-warn() { printf '   \033[33m!\033[0m %s\n' "$*"; }
+port_of() {
+  case $1 in whisper) echo 2022 ;; kokoro) echo 8880 ;; edge) echo 5050 ;; esac
+}
 
-as_root() {  # this machine's /usr/bin/sudo is a wrapper around ksudo
-  if [[ $EUID -eq 0 ]]; then "$@"
-  elif command -v ksudo >/dev/null; then ksudo "$@"
-  else sudo "$@"; fi
+is_up() {  # exit 0 if the service answers on its port
+  case $1 in
+    whisper) curl -s -m 3 -o /dev/null http://127.0.0.1:2022/ ;;
+    kokoro)  curl -s -m 3 -o /dev/null http://127.0.0.1:8880/v1/models ;;
+    edge)    curl -s -m 3 -o /dev/null http://127.0.0.1:5050/ ;;
+  esac
+}
+
+wait_up() {  # up to 60 s for the service to answer (Kokoro warms up slowly)
+  for _ in $(seq 1 60); do is_up "$1" && return 0; sleep 1; done
+  return 1
+}
+
+check_service() {
+  case $1 in whisper|kokoro|edge) ;; *) die "unknown service: $1 (use whisper, kokoro or edge)" ;; esac
 }
 
 set_env() {  # KEY VALUE: replace the active or commented line, else append
@@ -33,28 +59,68 @@ set_env() {  # KEY VALUE: replace the active or commented line, else append
   ok "$key=$val"
 }
 
-check_port() {  # name port path
-  if curl -s -m 3 -o /dev/null "http://127.0.0.1:$2$3"; then
-    printf '  ● %-8s :%s up\n' "$1" "$2"
-  else
-    printf '  ● %-8s :%s DOWN\n' "$1" "$2"; return 1
+docker_ready() {
+  if ! command -v docker >/dev/null; then
+    warn "docker not installed: Edge TTS unavailable. Install Docker, then ./main install"; return 1
+  fi
+  if ! "${COMPOSE[@]}" version >/dev/null 2>&1; then
+    warn "docker compose plugin missing: install docker-compose-plugin"; return 1
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    warn "cannot use docker (is it running, and is your user in the docker group? sudo usermod -aG docker \$USER, then log in again)"; return 1
   fi
 }
 
+build_edge() {  # rebuild from a fresh base image so the upgraded edge-tts is used
+  "${COMPOSE[@]}" build --pull >/dev/null 2>&1 || { warn "Edge TTS image build failed (see: docker compose -f edge/docker-compose.yml build)"; return 1; }
+}
+
+start_one() {
+  local s=$1
+  if is_up "$s"; then ok "$s already running"; return 0; fi
+  CURRENT=$s
+  if [[ $s == edge ]]; then
+    docker_ready || return 1
+    # --build picks up Dockerfile changes; --force-recreate replaces a container left over from an older image
+    "${COMPOSE[@]}" up -d --build --force-recreate
+  else
+    voicemode service start "$s" || { warn "$s did not start (./main logs $s)"; return 1; }
+  fi
+  if wait_up "$s"; then ok "$s up on :$(port_of "$s")"; CURRENT=""
+  else warn "$s not answering yet (./main logs $s)"; return 1; fi
+}
+
+stop_one() {
+  local s=$1
+  if [[ $s == edge ]]; then
+    if command -v docker >/dev/null; then "${COMPOSE[@]}" stop >/dev/null 2>&1 || true; fi
+  else
+    voicemode service stop "$s" >/dev/null 2>&1 || true
+  fi
+  ok "$s stopped"
+}
+
+on_interrupt() {  # Ctrl+C during a start: stop what was being started
+  echo; warn "interrupted"
+  if [[ -n $CURRENT ]]; then stop_one "$CURRENT"; fi
+  exit 130
+}
+
 status() {
-  local rc=0
-  check_port whisper 2022 / || rc=1
-  check_port kokoro 8880 /v1/models || rc=1
-  for s in "${SERVICES[@]}"; do voicemode service status "$s" 2>&1 | head -n 8 || true; done
-  return $rc
+  local s
+  for s in "${SERVICES[@]}"; do
+    if is_up "$s"; then printf '  ● %-8s :%s up\n' "$s" "$(port_of "$s")"
+    else printf '  ● %-8s :%s down\n' "$s" "$(port_of "$s")"; fi
+  done
 }
 
 install() {
-  local model=small lang=auto
+  local model=small lang=auto edge=1
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --model) model=$2; shift 2 ;;
       --lang)  lang=$2;  shift 2 ;;
+      --no-edge) edge=0; shift ;;
       *) echo "unknown option: $1"; exit 1 ;;
     esac
   done
@@ -93,39 +159,138 @@ install() {
   # a cut-off download leaves a truncated model (full file ~327 MB): move it aside so Kokoro re-downloads it
   local km=$HOME/.voicemode/services/kokoro/api/src/models/v1_0/kokoro-v1_0.pth
   if [[ -f $km ]] && (( $(stat -c %s "$km") < 300000000 )); then
-    mv "$km" "$km.broken.$(date +%s)"; warn "Kokoro model was incomplete; it will download again on start"
+    mv "$km" "$km.broken.$(date +%s)"; warn "Kokoro model was incomplete; it will download again on first start"
   fi
 
   step "Settings ($ENV_FILE)"
   set_env VOICEMODE_WHISPER_MODEL "$model"
   set_env VOICEMODE_WHISPER_LANGUAGE "$lang"
 
-  step "Enable and restart services"
-  for s in "${SERVICES[@]}"; do
-    voicemode service enable "$s" || warn "enable $s failed"
-    voicemode service restart "$s" || voicemode service start "$s" || warn "start $s failed"
+  step "No services at boot"
+  for s in whisper kokoro; do
+    voicemode service disable "$s" >/dev/null 2>&1 || warn "could not disable $s at boot (check: voicemode service status $s)"
+    if is_up "$s"; then stop_one "$s"; fi
   done
+  ok "whisper and kokoro start on demand only"
 
-  step "Verify (Kokoro can take up to 90 s to warm up)"
-  for _ in $(seq 1 45); do
-    curl -s -m 2 -o /dev/null http://127.0.0.1:8880/v1/models && break
-    sleep 2
-  done
-  status || true
+  if ((edge)); then
+    step "Edge TTS (Arabic voices, Docker)"
+    if docker_ready; then
+      if build_edge; then ok "image built (not started)"; fi
+      # containers from older setups restarted with Docker; turn that off
+      docker update --restart=no voicemode-edge-tts >/dev/null 2>&1 || true
+      if is_up edge; then stop_one edge; fi
+      ok "edge starts on demand only"
+    fi
+  fi
+
+  echo
+  echo "Nothing is running now. Start on demand:"
+  echo "  ./chat                 starts what it needs, stops it on exit"
+  echo "  ./main start           start all (needed for /talk-* commands)"
+  echo "  ./main stop            stop all"
   echo
   echo "Next: ./voice-plugin add    (then restart Claude Code)"
 }
 
-usage() { sed -n 2,8p "$0"; }
+uninstall_one() {  # programs only: models and settings in ~/.voicemode stay (see purge)
+  local s=$1
+  step "Remove $s"
+  stop_one "$s"
+  if [[ $s == edge ]]; then
+    if command -v docker >/dev/null; then
+      "${COMPOSE[@]}" down --rmi local --remove-orphans >/dev/null 2>&1 || true
+      docker rm -f voicemode-edge-tts >/dev/null 2>&1 || true
+    fi
+    ok "Edge container and local image removed"
+    return 0
+  fi
+  voicemode service disable "$s" >/dev/null 2>&1 || true
+  if voicemode service --help 2>&1 | grep -q uninstall; then
+    voicemode service uninstall "$s" && ok "$s removed" || warn "voicemode could not remove $s"
+  else
+    local dir=$HOME/.voicemode/services/$s
+    if [[ -d $dir ]]; then
+      echo "   $dir holds the program and its model."
+      if confirm "   Delete it?"; then rm -rf "$dir"; ok "deleted $dir"; else ok "kept"; fi
+    else
+      ok "not installed"
+    fi
+  fi
+}
+
+purge() {  # everything VoiceMode put here; apt packages, uv and Docker stay
+  step "Uninstall all services"
+  for s in "${SERVICES[@]}"; do uninstall_one "$s"; done
+
+  step "VoiceMode data (~/.voicemode)"
+  if [[ -d $HOME/.voicemode ]]; then
+    echo "   $(du -sh "$HOME/.voicemode" | cut -f1) in ~/.voicemode: models, settings (voicemode.env, talk.state), logs"
+    if confirm "   Delete ~/.voicemode?"; then rm -rf "$HOME/.voicemode"; ok "deleted"; else ok "kept"; fi
+  else ok "none"; fi
+
+  step "voice-mode CLI"
+  if command -v uv >/dev/null && uv tool list 2>/dev/null | grep -q '^voice-mode '; then
+    if confirm "   Uninstall the voice-mode CLI (uv tool)?"; then
+      uv tool uninstall voice-mode >/dev/null 2>&1 && ok "removed" || warn "could not remove voice-mode"
+    else ok "kept"; fi
+  else ok "not installed"; fi
+
+  step "Edge base image"
+  if command -v docker >/dev/null && docker image inspect travisvn/openai-edge-tts:latest >/dev/null 2>&1; then
+    if confirm "   Remove the downloaded image travisvn/openai-edge-tts?"; then
+      docker image rm travisvn/openai-edge-tts:latest >/dev/null 2>&1 && ok "removed" || warn "could not remove (in use?)"
+    else ok "kept"; fi
+  else ok "not present"; fi
+
+  echo
+  echo "Kept: apt packages (ffmpeg, portaudio, ...), uv, Docker, your Claude Code login."
+  echo "Also: ./chat purge (saved chats), ./voice-plugin uninstall (Claude Code plugin)."
+}
+
+usage() {
+  cat <<'EOF'
+main: VoiceMode services, started on demand.
+  ./main install [--model M] [--lang L] [--no-edge]
+  ./main start | stop | restart [whisper|kokoro|edge ...]
+  ./main status
+  ./main check whisper|kokoro|edge
+  ./main logs [whisper|kokoro]
+  ./main uninstall [whisper|kokoro|edge ...] [-y]
+  ./main purge [-y]
+EOF
+}
 
 case "${1:-status}" in
   install) shift; install "$@" ;;
   start|stop|restart)
-    for s in "${SERVICES[@]}"; do voicemode service "$1" "$s" || warn "$1 $s failed"; done ;;
+    action=$1; shift
+    targets=("$@"); ((${#targets[@]})) || targets=(whisper kokoro edge)
+    rc=0
+    trap on_interrupt INT
+    for s in "${targets[@]}"; do
+      check_service "$s"
+      case $action in
+        start)   start_one "$s" || rc=1 ;;
+        stop)    stop_one "$s" ;;
+        restart) stop_one "$s"; start_one "$s" || rc=1 ;;
+      esac
+    done
+    exit $rc ;;
+  check)
+    check_service "${2:?usage: ./main check whisper|kokoro|edge}"
+    is_up "$2" ;;
   status) status ;;
   logs)
     s=${2:-kokoro}
+    check_service "$s"
     journalctl --user -u "voicemode-$s" -n 80 --no-pager 2>/dev/null || voicemode service logs "$s" ;;
+  uninstall)
+    shift; parse_yes "$@"
+    targets=(${REST_ARGS[@]+"${REST_ARGS[@]}"}); ((${#targets[@]})) || targets=(whisper kokoro edge)
+    for s in "${targets[@]}"; do check_service "$s"; uninstall_one "$s"; done ;;
+  purge)
+    shift; parse_yes "$@"; purge ;;
   -h|--help|help) usage ;;
   *) usage; exit 1 ;;
 esac

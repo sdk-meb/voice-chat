@@ -1,0 +1,15 @@
+# Edge TTS: speaks with Microsoft Edge voices (free, online), including Arabic.
+# Used by ./chat --tts edge. Started on demand by ./main start and ./chat (never at boot).
+# Listens on 127.0.0.1:5050 (OpenAI-compatible /v1/audio/speech).
+services:
+  edge-tts:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: voicemode-edge-tts:local
+    container_name: voicemode-edge-tts
+    ports:
+      - "127.0.0.1:5050:5050"
+    environment:
+      - API_KEY=local-key
+      - REQUIRE_API_KEY=False

@@ -10,6 +10,8 @@ Usage:
     ./chat --model claude-sonnet-5-5 --voice bm_george
     ./chat --enter               # Enter-to-start / Enter-to-stop instead of holding Space
     ./chat --project ~/Workspace/some-project   # talk about a project: Claude can read its files (read-only)
+    ./chat --lang ar --replay-lang Arabic --tts edge --voice ar-SA-HamedNeural
+                                 # you speak Arabic; Claude replies in Arabic; Edge TTS reads it
     ./chat --name trip-plan      # name this chat (default: date and time)
     ./chat --resume              # continue the most recent saved chat
     ./chat --resume trip-plan    # continue a named chat
@@ -19,7 +21,8 @@ Keys (default):
     hold Space     record; release Space to send
     Ctrl+C         quit
 
-Hold-to-talk needs an X11 session (pynput). On Wayland, or without a display, use --enter.
+The mode is chosen from XDG_SESSION_TYPE: x11 = hold Space, anything else (wayland) = Enter.
+--enter forces Enter mode.
 
 Needs: Whisper on 127.0.0.1:2022, Kokoro on 127.0.0.1:8880, ffmpeg (ffmpeg + ffplay).
 By default Claude replies through `claude -p`, which uses your Claude Code login.
@@ -38,19 +41,23 @@ import time
 import anthropic
 import requests
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.abspath(__file__))  # app/
+ROOT = os.path.dirname(HERE)                        # the voice project folder
 # Claude Code setup used only by voice chat, kept apart from your normal Claude Code config.
-CLAUDE_SETTINGS = os.path.join(HERE, "voice_chat.claude-settings.json")
-CLAUDE_MCP = os.path.join(HERE, "voice_chat.mcp.json")
+CLAUDE_SETTINGS = os.path.join(HERE, "claude-settings.json")
+CLAUDE_MCP = os.path.join(HERE, "mcp.json")
 
 WHISPER_URL = "http://127.0.0.1:2022/v1/audio/transcriptions"
-KOKORO_URL = "http://127.0.0.1:8880/v1/audio/speech"
+KOKORO_URL = "http://127.0.0.1:8880/v1/audio/speech"  # local Kokoro: English, Spanish, French, Hindi, ...
+EDGE_URL = "http://127.0.0.1:5050/v1/audio/speech"    # openai-edge-tts server (Edge voices, incl. Arabic)
+OPENAI_URL = "https://api.openai.com/v1/audio/speech"  # paid, needs OPENAI_API_KEY
+TTS_DEFAULT_VOICE = {"kokoro": "af_heart", "edge": "en-US-AriaNeural", "openai": "alloy"}
 SYSTEM = (
     "You are a voice assistant. Reply in 1-3 short sentences of plain spoken "
     "language: no lists, code, markdown, URLs or symbols."
 )
 MAX_HISTORY = 20  # messages kept (about 10 exchanges)
-CHATS_DIR = os.path.join(HERE, "chats")  # saved chats, kept apart from Claude Code sessions
+CHATS_DIR = os.path.join(ROOT, "chats")  # saved chats, kept apart from Claude Code sessions
 
 
 def chat_path(name: str) -> str:
@@ -131,11 +138,19 @@ def transcribe(path: str, lang: str) -> str:
     return r.json().get("text", "").strip()
 
 
-def speak(text: str, voice: str, path: str) -> None:
+def speak(text: str, tts: str, voice: str, path: str) -> None:
+    """Read the reply aloud with the chosen speech engine."""
+    if tts == "kokoro":
+        url, headers, model = KOKORO_URL, {}, "kokoro"
+    elif tts == "edge":
+        url, headers, model = EDGE_URL, {"Authorization": "Bearer local-key"}, "tts-1"
+    else:
+        url, headers, model = OPENAI_URL, {"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"}, "tts-1"
+    # Kokoro returns WAV; the Edge and OpenAI servers are asked for MP3 (widely supported).
+    fmt = "wav" if tts == "kokoro" else "mp3"
     r = requests.post(
-        KOKORO_URL,
-        json={"model": "kokoro", "input": text, "voice": voice, "response_format": "wav"},
-        timeout=300,
+        url, headers=headers, timeout=300,
+        json={"model": model, "input": text, "voice": voice, "response_format": fmt},
     )
     r.raise_for_status()
     with open(path, "wb") as f:
@@ -206,8 +221,13 @@ def capture(args: argparse.Namespace, watcher, wav_in: str) -> bool:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", default="claude-haiku-5-5", help="Claude model id")
-    ap.add_argument("--voice", default="af_heart", help="Kokoro voice, e.g. af_sky, bm_george")
-    ap.add_argument("--lang", default="auto", help="Whisper language: auto, en, ar, ...")
+    ap.add_argument("--tts", choices=["kokoro", "edge", "openai"], default="kokoro",
+                    help="speech engine: kokoro (local, no Arabic), edge (local Edge TTS server on :5050, "
+                         "Arabic voices), openai (paid, OPENAI_API_KEY)")
+    ap.add_argument("--voice", help="voice for the chosen --tts (default: af_heart / en-US-AriaNeural / alloy)")
+    ap.add_argument("--lang", default="auto", help="input language for Whisper: auto, en, ar, ...")
+    ap.add_argument("--replay-lang", dest="replay_lang", metavar="LANG",
+                    help="language Claude replies in, e.g. Arabic; sent with the first message of a chat")
     ap.add_argument("--input", default="pulse", help="ffmpeg input device (pulse, or an ALSA device such as default)")
     ap.add_argument("--enter", action="store_true", help="Enter to start and stop, instead of holding Space")
     ap.add_argument("--project", help="folder Claude may read (read-only) while you talk about it")
@@ -217,7 +237,22 @@ def main() -> None:
     ap.add_argument("--api", action="store_true",
                     help="use the Anthropic API (billed per token) instead of your Claude Code login")
     ap.add_argument("--no-speak", action="store_true", help="print replies only, do not read them aloud")
+    ap.add_argument("--needs", action="store_true", help=argparse.SUPPRESS)  # used by ./chat: list services
     args = ap.parse_args()
+    if not args.voice:
+        # Edge needs a voice in the reply's language (an English voice cannot read Arabic text)
+        if args.tts == "edge" and (args.lang or "").startswith("ar"):
+            args.voice = "ar-SA-HamedNeural"
+        else:
+            args.voice = TTS_DEFAULT_VOICE[args.tts]
+    if args.tts == "openai" and not os.environ.get("OPENAI_API_KEY"):
+        ap.error("--tts openai needs OPENAI_API_KEY in the environment")
+    if args.needs:  # ./chat asks which local services this chat needs
+        needs = ["whisper"]
+        if not args.no_speak and args.tts in ("kokoro", "edge"):
+            needs.append(args.tts)
+        print(" ".join(needs))
+        return
     if args.project:
         args.project = os.path.abspath(os.path.expanduser(args.project))
         if not os.path.isdir(args.project):
@@ -236,12 +271,19 @@ def main() -> None:
     else:
         name = args.name or time.strftime("%Y%m%d-%H%M%S")
 
+    # Hold Space works only on X11; Wayland blocks global key listening. Pick by session type.
+    session = os.environ.get("XDG_SESSION_TYPE", "").lower()
     watcher = None
-    if not args.enter:
+    if args.enter:
+        pass
+    elif session == "x11":
         try:
             watcher = SpaceWatcher()
-        except Exception as e:  # no X11 display, or pynput missing
+        except Exception as e:  # pynput missing or no display
             print(f"Hold-to-talk unavailable ({e}). Using Enter mode.\n")
+    else:
+        print(f"Session '{session or 'unknown'}': hold-to-talk needs X11, so using Enter mode. "
+              "Use --enter to choose it explicitly.\n")
 
     client = anthropic.Anthropic() if args.api else None
     if not args.api:
@@ -249,7 +291,7 @@ def main() -> None:
     workdir = tempfile.mkdtemp(prefix="voice_chat_")
     wav_in = os.path.join(workdir, "in.wav")
     wav_out = os.path.join(workdir, "out.wav")
-    print(f"Voice chat with {args.model} · voice {args.voice} · "
+    print(f"Voice chat with {args.model} · {args.tts} voice {args.voice} · "
           f"{'hold Space to talk' if watcher else 'Enter to talk'} · Ctrl+C to quit\n")
 
     try:
@@ -267,7 +309,10 @@ def main() -> None:
                     continue
                 print(f"You: {text}")
 
-                history.append({"role": "user", "content": text})
+                content = text
+                if args.replay_lang and not history:  # first message of a new chat
+                    content = f"(Reply in {args.replay_lang}.) {text}"
+                history.append({"role": "user", "content": content})
                 history = history[-MAX_HISTORY:]
                 reply = ask_claude(history, args, client)
                 history.append({"role": "assistant", "content": reply})
@@ -276,9 +321,9 @@ def main() -> None:
                 print(f"Claude: {reply}\n")
 
                 if not args.no_speak:
-                    speak(reply, args.voice, wav_out)
+                    speak(reply, args.tts, args.voice, wav_out)
             except requests.ConnectionError as e:
-                print(f"   Whisper or Kokoro is not reachable ({e}). Check ./main status.\n")
+                print(f"   Whisper or the speech service is not reachable ({e}). Check ./main status.\n")
             except RuntimeError as e:  # claude -p failed (e.g. not logged in)
                 print(f"   Claude error: {e}\n")
                 if history and history[-1]["role"] == "user":

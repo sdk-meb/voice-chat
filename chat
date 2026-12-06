@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# chat — voice chat with Claude (voice_chat.py): mic -> Whisper -> Claude -> Kokoro -> speakers.
+# chat — voice chat with Claude (app/voice_chat.py): mic -> Whisper -> Claude -> TTS -> speakers.
 #
 # Usage:
-#   ./chat [run] [voice_chat.py options]   start the chat (default). Options: --model --voice --lang --api --no-speak
+#   ./chat [run] [voice_chat.py options]   start the chat (default). ./chat run -h lists the options.
 #   ./chat install                          check ffmpeg, uv and claude; create the chat setup files
 #   ./chat whisper [on|off]                 speech input for /talk-* commands (flip if omitted)
 #   ./chat kokoro  [on|off]                 voice output for /talk-* commands (flip if omitted)
+#   ./chat uninstall [-y]                   remove the chat setup files and talk.state
+#   ./chat purge [-y]                       uninstall, and delete saved chats (asks first)
 #
-# Needs VoiceMode services first: ./main install
+# The services a chat needs are started for it and stopped when it exits (see ./main).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 export PATH="$HOME/.local/bin:$PATH"
+source "$HERE/lib/common.sh"
 STATE="$HOME/.voicemode/talk.state"
-
-step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
-ok()   { printf '   \033[32m✓\033[0m %s\n' "$*"; }
-warn() { printf '   \033[33m!\033[0m %s\n' "$*"; }
+APP="$HERE/app/voice_chat.py"
 
 install() {
   step "Requirements"
@@ -23,9 +23,9 @@ install() {
     if command -v "$c" >/dev/null; then ok "$c"; else warn "$c not found"; fi
   done
   step "Chat setup files (no plugins, no MCP servers)"
-  [[ -f $HERE/voice_chat.claude-settings.json ]] || printf '{\n  "enabledPlugins": {\n    "voicemode@voicemode": false\n  }\n}\n' > "$HERE/voice_chat.claude-settings.json"
-  [[ -f $HERE/voice_chat.mcp.json ]] || printf '{\n  "mcpServers": {}\n}\n' > "$HERE/voice_chat.mcp.json"
-  ok "voice_chat.claude-settings.json, voice_chat.mcp.json"
+  [[ -f $HERE/app/claude-settings.json ]] || printf '{\n  "enabledPlugins": {\n    "voicemode@voicemode": false\n  }\n}\n' > "$HERE/app/claude-settings.json"
+  [[ -f $HERE/app/mcp.json ]] || printf '{\n  "mcpServers": {}\n}\n' > "$HERE/app/mcp.json"
+  ok "app/claude-settings.json, app/mcp.json"
   echo; echo "Chat uses your Claude Code login. Run: ./chat"
 }
 
@@ -46,14 +46,74 @@ set_switch() {  # KEY on|off|(empty = flip)
   fi
 }
 
-usage() { sed -n 2,11p "$0"; }
+uninstall() {  # the setup files are created again by the next run
+  step "Chat setup files and switches"
+  rm -f "$HERE/app/claude-settings.json" "$HERE/app/mcp.json" && ok "removed app/claude-settings.json, app/mcp.json"
+  rm -f "$STATE" && ok "removed talk.state (/talk-* switches reset on next use)"
+}
+
+purge() {
+  uninstall
+  step "Saved chats"
+  local dir="$HERE/chats" n size
+  if [[ -d $dir ]]; then
+    n=$(find "$dir" -name '*.json' | wc -l)
+    size=$(du -sh "$dir" | cut -f1)
+    echo "   $n saved chat(s), $size in $dir"
+    if confirm "   Delete them?"; then rm -rf "$dir"; ok "deleted"; else ok "kept"; fi
+  else
+    ok "none"
+  fi
+  echo; echo "Your Claude Code login and the services are not touched. Services: ./main uninstall"
+}
+
+STARTED=()
+stop_started() {  # stop only the services this run started
+  local s
+  for s in ${STARTED[@]+"${STARTED[@]}"}; do "$HERE/main" stop "$s" >/dev/null 2>&1 || true; done
+  STARTED=()
+}
+
+run_chat() {
+  # Python lists the services this chat needs, and rejects bad options before anything starts.
+  local needs s
+  needs=$(uv run --quiet "$APP" --needs "$@") || exit 1
+  trap stop_started EXIT
+  trap 'stop_started; exit 130' INT TERM
+  for s in $needs; do
+    if "$HERE/main" check "$s" >/dev/null 2>&1; then continue; fi
+    echo "Starting $s..."
+    STARTED+=("$s")
+    if ! "$HERE/main" start "$s"; then
+      echo "Could not start $s. Fix it (./main logs $s) and try again."
+      exit 1
+    fi
+  done
+  uv run --quiet "$APP" "$@"
+}
+
+usage() {
+  cat <<'EOF'
+chat: voice chat with Claude, and its settings.
+  ./chat [run] [options]      start the chat (./chat run -h lists the options)
+  ./chat install
+  ./chat whisper [on|off]     speech input for /talk-* commands
+  ./chat kokoro  [on|off]     voice output for /talk-* commands
+  ./chat uninstall [-y]
+  ./chat purge [-y]           also deletes saved chats (asks first)
+Common options: --model M --tts kokoro|edge|openai --voice V --lang L --replay-lang X
+                --project DIR --name N --resume [N] --enter --api --no-speak
+EOF
+}
 
 case "${1:-run}" in
-  install)  install ;;
-  whisper)  set_switch WHISPER "${2:-}" ;;
-  kokoro)   set_switch KOKORO "${2:-}" ;;
-  run)      [[ $# -gt 0 ]] && shift; exec uv run "$HERE/voice_chat.py" "$@" ;;
-  -*)       exec uv run "$HERE/voice_chat.py" "$@" ;;
   -h|--help|help) usage ;;
+  install)   install ;;
+  whisper)   set_switch WHISPER "${2:-}" ;;
+  kokoro)    set_switch KOKORO "${2:-}" ;;
+  uninstall) parse_yes "${@:2}"; uninstall ;;
+  purge)     parse_yes "${@:2}"; purge ;;
+  run)       shift; if [[ " $* " == *" -h "* || " $* " == *" --help "* ]]; then exec uv run --quiet "$APP" "$@"; fi; run_chat "$@" ;;
+  -*)        if [[ " $* " == *" -h "* || " $* " == *" --help "* ]]; then exec uv run --quiet "$APP" "$@"; fi; run_chat "$@" ;;
   *) usage; exit 1 ;;
 esac

@@ -1,29 +1,28 @@
 #!/usr/bin/env bash
 # voice-plugin — the VoiceMode Claude Code plugin (MCP server, skills, hooks) and our slash commands.
 #
-# Usage: ./voice-plugin {add|install|remove|purge}
-#   add      add the marketplace and install the voicemode plugin; removes the old voice-mcp entry
-#   install  copy commands/*.md to ~/.claude/commands  (/talk-haiku, /talk-sonnet, /talk-opus)
-#   remove   uninstall the plugin and delete our commands (keeps settings and services)
-#   purge    remove + delete VoiceMode settings (~/.voicemode/voicemode.env, talk.state); asks first.
-#            Services are not touched: use ./main to stop them.
+# Usage: ./voice-plugin {add|install|uninstall|purge} [-y]   (remove = uninstall)
+#   add        add the marketplace and install the voicemode plugin; removes the old voice-mcp entry
+#   install    copy commands/*.md to ~/.claude/commands  (/talk-haiku, /talk-sonnet, /talk-opus)
+#   uninstall  remove the plugin, the marketplace entry and our commands (services and settings stay)
+#   purge      uninstall, plus any leftover voice-mcp entry. Settings and services belong to
+#              ./main purge and ./chat purge.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 export PATH="$HOME/.local/bin:$PATH"
+source "$HERE/lib/common.sh"
+MARKETPLACE="mbailey/voicemode"
 CMD_SRC="$HERE/commands"
 CMD_DST="$HOME/.claude/commands"
+# commands we installed under older names; removed on install and uninstall
 LEGACY=(talk.md whisper.md kokoro.md whisper-haiku.md whisper-sonnet.md whisper-opus.md)
 
-step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
-ok()   { printf '   \033[32m✓\033[0m %s\n' "$*"; }
-warn() { printf '   \033[33m!\033[0m %s\n' "$*"; }
-
-need_claude() { command -v claude >/dev/null || { warn "claude CLI not found"; exit 1; }; }
+need_claude() { command -v claude >/dev/null || die "claude CLI not found"; }
 
 add() {
   need_claude
   step "Plugin voicemode@voicemode"
-  claude plugin marketplace add mbailey/voicemode || true
+  claude plugin marketplace add "$MARKETPLACE" || true
   claude plugin install voicemode@voicemode
   step "Old duplicate MCP entry"
   if claude mcp get voice-mcp >/dev/null 2>&1; then claude mcp remove voice-mcp -s user && ok "removed voice-mcp"
@@ -39,23 +38,27 @@ install() {
   echo; echo "Restart Claude Code to load new commands."
 }
 
-remove() {
+uninstall() {
   need_claude
   step "Plugin"
   claude plugin uninstall voicemode@voicemode && ok "plugin removed" || warn "plugin was not installed"
+  step "Marketplace"
+  if claude plugin marketplace list 2>/dev/null | grep -q "voicemode"; then
+    claude plugin marketplace remove "$MARKETPLACE" >/dev/null 2>&1 \
+      && ok "marketplace removed" \
+      || warn "remove it by hand: claude plugin marketplace remove $MARKETPLACE"
+  else ok "not added"; fi
   step "Commands"
   for f in "$CMD_SRC"/*.md; do rm -f "$CMD_DST/$(basename "$f")"; ok "removed /$(basename "$f" .md)"; done
   for name in "${LEGACY[@]}"; do rm -f "$CMD_DST/$name"; done
 }
 
 purge() {
-  remove
-  step "Settings"
-  read -rp "Delete ~/.voicemode/voicemode.env and talk.state too? [y/N] " a
-  if [[ ${a:-n} == [yY] ]]; then
-    rm -f "$HOME/.voicemode/voicemode.env" "$HOME/.voicemode/talk.state"
-    ok "settings deleted (services are still installed: ./main stop)"
-  else ok "kept"; fi
+  uninstall
+  step "Leftover MCP entry"
+  if claude mcp get voice-mcp >/dev/null 2>&1; then claude mcp remove voice-mcp -s user && ok "removed voice-mcp"
+  else ok "none"; fi
+  echo; echo "Settings and services are not touched here: ./main purge and ./chat purge."
 }
 
 usage() { sed -n 2,9p "$0"; }
@@ -63,8 +66,8 @@ usage() { sed -n 2,9p "$0"; }
 case "${1:-}" in
   add) add ;;
   install) install ;;
-  remove) remove ;;
-  purge) purge ;;
+  uninstall|remove) parse_yes "${@:2}"; uninstall ;;
+  purge) parse_yes "${@:2}"; purge ;;
   -h|--help|help|"") usage ;;
   *) usage; exit 1 ;;
 esac
