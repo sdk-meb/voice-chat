@@ -1,2 +1,4 @@
 chats/
 __pycache__/
+
+.env
