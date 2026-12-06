@@ -1,11 +1,11 @@
 ---
-description: Talk with Claude (Sonnet) — input via Whisper if /whisper is on, else built-in /voice; output via Kokoro if /kokoro is on
+description: Talk with Claude (Opus) — input via Whisper if WHISPER=on (`./chat whisper`), else built-in /voice; output via Kokoro if KOKORO=on (`./chat kokoro`)
 argument-hint: "[voice] [message]"
-model: sonnet
+model: opus
 allowed-tools: Read, mcp__plugin_voicemode_voicemode__converse
 ---
 
-# /talk-sonnet (Sonnet)
+# /talk-opus (Opus)
 
 Arguments: `$ARGUMENTS`
 
@@ -25,7 +25,7 @@ If the file is missing, use WHISPER=off and KOKORO=on.
 
 ## Mode A: WHISPER=on (speech to speech)
 
-- Requires KOKORO=on. If KOKORO=off, print one line: "Whisper needs Kokoro on. Run /kokoro on." and stop.
+- Requires KOKORO=on. If KOKORO=off, print one line: "Whisper needs Kokoro on. Run `./chat kokoro on` in a terminal." and stop.
 - Speak and listen only: no text in, no text out.
 - Each reply: call `converse` with `message` = your reply (1–2 short sentences, plain speech)
   and `wait_for_response: true`. The result is the user's next words; treat it as their

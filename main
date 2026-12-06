@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# main — VoiceMode local services: Whisper (speech-to-text, :2022) and Kokoro (text-to-speech, :8880).
+#
+# Usage:
+#   ./main install [--model base|small|medium|large-v3-turbo] [--lang auto|en|ar|...]
+#   ./main start | stop | restart | status
+#   ./main logs [whisper|kokoro]
+#
+# Claude Code plugin and commands: ./voice-plugin    Voice chat: ./chat
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+SERVICES=(whisper kokoro)
+ENV_FILE="$HOME/.voicemode/voicemode.env"
+
+step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+ok()   { printf '   \033[32m✓\033[0m %s\n' "$*"; }
+warn() { printf '   \033[33m!\033[0m %s\n' "$*"; }
+
+as_root() {  # this machine's /usr/bin/sudo is a wrapper around ksudo
+  if [[ $EUID -eq 0 ]]; then "$@"
+  elif command -v ksudo >/dev/null; then ksudo "$@"
+  else sudo "$@"; fi
+}
+
+set_env() {  # KEY VALUE: replace the active or commented line, else append
+  local key=$1 val=$2
+  mkdir -p "$(dirname "$ENV_FILE")"; touch "$ENV_FILE"
+  if grep -qE "^#? ?${key}=" "$ENV_FILE"; then
+    sed -i -E "0,/^#? ?${key}=.*/s||${key}=${val}|" "$ENV_FILE"
+  else
+    printf '%s=%s\n' "$key" "$val" >> "$ENV_FILE"
+  fi
+  ok "$key=$val"
+}
+
+check_port() {  # name port path
+  if curl -s -m 3 -o /dev/null "http://127.0.0.1:$2$3"; then
+    printf '  ● %-8s :%s up\n' "$1" "$2"
+  else
+    printf '  ● %-8s :%s DOWN\n' "$1" "$2"; return 1
+  fi
+}
+
+status() {
+  local rc=0
+  check_port whisper 2022 / || rc=1
+  check_port kokoro 8880 /v1/models || rc=1
+  for s in "${SERVICES[@]}"; do voicemode service status "$s" 2>&1 | head -n 8 || true; done
+  return $rc
+}
+
+install() {
+  local model=small lang=auto
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --model) model=$2; shift 2 ;;
+      --lang)  lang=$2;  shift 2 ;;
+      *) echo "unknown option: $1"; exit 1 ;;
+    esac
+  done
+
+  step "System packages"
+  local pkgs=(ffmpeg gcc g++ make cmake git pkg-config python3-dev libportaudio2
+              portaudio19-dev libasound2-dev libsdl2-dev curl) missing=()
+  for p in "${pkgs[@]}"; do dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p"); done
+  if ((${#missing[@]})); then
+    echo "   installing: ${missing[*]}"
+    as_root apt-get update -qq
+    as_root apt-get install -y "${missing[@]}"
+  else ok "all present"; fi
+
+  step "uv / uvx"
+  if command -v uv >/dev/null && command -v uvx >/dev/null; then ok "$(uv --version)"
+  else curl -LsSf https://astral.sh/uv/install.sh | sh; ok "$(uv --version)"; fi
+
+  step "VoiceMode CLI"
+  # the official `uvx voice-mode-install` fails its dpkg check on this machine, so install directly
+  if command -v voicemode >/dev/null && voicemode --version >/dev/null 2>&1; then
+    uv tool upgrade voice-mode >/dev/null 2>&1 || true; ok "installed"
+  else
+    uv tool install --force voice-mode
+  fi
+
+  step "Whisper (model: $model)"
+  if [[ -d $HOME/.voicemode/services/whisper ]]; then ok "installed"
+  else voicemode service install whisper --model "$model"; fi
+  if [[ -f $HOME/.voicemode/services/whisper/models/ggml-$model.bin ]]; then ok "model $model present"
+  else voicemode whisper install --model "$model"; fi
+
+  step "Kokoro (text-to-speech)"
+  if [[ -d $HOME/.voicemode/services/kokoro ]]; then ok "installed"
+  else voicemode service install kokoro; fi
+  # a cut-off download leaves a truncated model (full file ~327 MB): move it aside so Kokoro re-downloads it
+  local km=$HOME/.voicemode/services/kokoro/api/src/models/v1_0/kokoro-v1_0.pth
+  if [[ -f $km ]] && (( $(stat -c %s "$km") < 300000000 )); then
+    mv "$km" "$km.broken.$(date +%s)"; warn "Kokoro model was incomplete; it will download again on start"
+  fi
+
+  step "Settings ($ENV_FILE)"
+  set_env VOICEMODE_WHISPER_MODEL "$model"
+  set_env VOICEMODE_WHISPER_LANGUAGE "$lang"
+
+  step "Enable and restart services"
+  for s in "${SERVICES[@]}"; do
+    voicemode service enable "$s" || warn "enable $s failed"
+    voicemode service restart "$s" || voicemode service start "$s" || warn "start $s failed"
+  done
+
+  step "Verify (Kokoro can take up to 90 s to warm up)"
+  for _ in $(seq 1 45); do
+    curl -s -m 2 -o /dev/null http://127.0.0.1:8880/v1/models && break
+    sleep 2
+  done
+  status || true
+  echo
+  echo "Next: ./voice-plugin add    (then restart Claude Code)"
+}
+
+usage() { sed -n 2,8p "$0"; }
+
+case "${1:-status}" in
+  install) shift; install "$@" ;;
+  start|stop|restart)
+    for s in "${SERVICES[@]}"; do voicemode service "$1" "$s" || warn "$1 $s failed"; done ;;
+  status) status ;;
+  logs)
+    s=${2:-kokoro}
+    journalctl --user -u "voicemode-$s" -n 80 --no-pager 2>/dev/null || voicemode service logs "$s" ;;
+  -h|--help|help) usage ;;
+  *) usage; exit 1 ;;
+esac

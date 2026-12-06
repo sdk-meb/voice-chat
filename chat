@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# chat — voice chat with Claude (voice_chat.py): mic -> Whisper -> Claude -> Kokoro -> speakers.
+#
+# Usage:
+#   ./chat [run] [voice_chat.py options]   start the chat (default). Options: --model --voice --lang --api --no-speak
+#   ./chat install                          check ffmpeg, uv and claude; create the chat setup files
+#   ./chat whisper [on|off]                 speech input for /talk-* commands (flip if omitted)
+#   ./chat kokoro  [on|off]                 voice output for /talk-* commands (flip if omitted)
+#
+# Needs VoiceMode services first: ./main install
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+export PATH="$HOME/.local/bin:$PATH"
+STATE="$HOME/.voicemode/talk.state"
+
+step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+ok()   { printf '   \033[32m✓\033[0m %s\n' "$*"; }
+warn() { printf '   \033[33m!\033[0m %s\n' "$*"; }
+
+install() {
+  step "Requirements"
+  for c in ffmpeg ffplay uv claude; do
+    if command -v "$c" >/dev/null; then ok "$c"; else warn "$c not found"; fi
+  done
+  step "Chat setup files (no plugins, no MCP servers)"
+  [[ -f $HERE/voice_chat.claude-settings.json ]] || printf '{\n  "enabledPlugins": {\n    "voicemode@voicemode": false\n  }\n}\n' > "$HERE/voice_chat.claude-settings.json"
+  [[ -f $HERE/voice_chat.mcp.json ]] || printf '{\n  "mcpServers": {}\n}\n' > "$HERE/voice_chat.mcp.json"
+  ok "voice_chat.claude-settings.json, voice_chat.mcp.json"
+  echo; echo "Chat uses your Claude Code login. Run: ./chat"
+}
+
+set_switch() {  # KEY on|off|(empty = flip)
+  local key=$1 want=${2:-} cur new
+  mkdir -p "$(dirname "$STATE")"
+  [[ -f $STATE ]] || printf 'WHISPER=off\nKOKORO=on\n' > "$STATE"
+  cur=$(sed -n "s/^${key}=//p" "$STATE")
+  new=$want
+  if [[ $new != on && $new != off ]]; then [[ $cur == on ]] && new=off || new=on; fi
+  sed -i "s/^${key}=.*/${key}=${new}/" "$STATE"
+  if [[ $key == WHISPER ]]; then
+    if [[ $new == on ]]; then echo "Whisper is on. Turn /voice off. /talk-* runs speech to speech."
+    else echo "Whisper is off. Turn /voice on. /talk-* uses built-in /voice."; fi
+  else
+    if [[ $new == on ]]; then echo "Kokoro is on. Replies will be read aloud."
+    else echo "Kokoro is off. Replies will be text only."; fi
+  fi
+}
+
+usage() { sed -n 2,11p "$0"; }
+
+case "${1:-run}" in
+  install)  install ;;
+  whisper)  set_switch WHISPER "${2:-}" ;;
+  kokoro)   set_switch KOKORO "${2:-}" ;;
+  run)      [[ $# -gt 0 ]] && shift; exec uv run "$HERE/voice_chat.py" "$@" ;;
+  -*)       exec uv run "$HERE/voice_chat.py" "$@" ;;
+  -h|--help|help) usage ;;
+  *) usage; exit 1 ;;
+esac

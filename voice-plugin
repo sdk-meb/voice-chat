@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# voice-plugin — the VoiceMode Claude Code plugin (MCP server, skills, hooks) and our slash commands.
+#
+# Usage: ./voice-plugin {add|install|remove|purge}
+#   add      add the marketplace and install the voicemode plugin; removes the old voice-mcp entry
+#   install  copy commands/*.md to ~/.claude/commands  (/talk-haiku, /talk-sonnet, /talk-opus)
+#   remove   uninstall the plugin and delete our commands (keeps settings and services)
+#   purge    remove + delete VoiceMode settings (~/.voicemode/voicemode.env, talk.state); asks first.
+#            Services are not touched: use ./main to stop them.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+export PATH="$HOME/.local/bin:$PATH"
+CMD_SRC="$HERE/commands"
+CMD_DST="$HOME/.claude/commands"
+LEGACY=(talk.md whisper.md kokoro.md whisper-haiku.md whisper-sonnet.md whisper-opus.md)
+
+step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+ok()   { printf '   \033[32m✓\033[0m %s\n' "$*"; }
+warn() { printf '   \033[33m!\033[0m %s\n' "$*"; }
+
+need_claude() { command -v claude >/dev/null || { warn "claude CLI not found"; exit 1; }; }
+
+add() {
+  need_claude
+  step "Plugin voicemode@voicemode"
+  claude plugin marketplace add mbailey/voicemode || true
+  claude plugin install voicemode@voicemode
+  step "Old duplicate MCP entry"
+  if claude mcp get voice-mcp >/dev/null 2>&1; then claude mcp remove voice-mcp -s user && ok "removed voice-mcp"
+  else ok "none"; fi
+  echo; echo "Restart Claude Code, or run /mcp and reconnect voicemode."
+}
+
+install() {
+  step "Commands -> $CMD_DST"
+  mkdir -p "$CMD_DST"
+  for name in "${LEGACY[@]}"; do rm -f "$CMD_DST/$name"; done
+  for f in "$CMD_SRC"/*.md; do cp "$f" "$CMD_DST/"; ok "/$(basename "$f" .md)"; done
+  echo; echo "Restart Claude Code to load new commands."
+}
+
+remove() {
+  need_claude
+  step "Plugin"
+  claude plugin uninstall voicemode@voicemode && ok "plugin removed" || warn "plugin was not installed"
+  step "Commands"
+  for f in "$CMD_SRC"/*.md; do rm -f "$CMD_DST/$(basename "$f")"; ok "removed /$(basename "$f" .md)"; done
+  for name in "${LEGACY[@]}"; do rm -f "$CMD_DST/$name"; done
+}
+
+purge() {
+  remove
+  step "Settings"
+  read -rp "Delete ~/.voicemode/voicemode.env and talk.state too? [y/N] " a
+  if [[ ${a:-n} == [yY] ]]; then
+    rm -f "$HOME/.voicemode/voicemode.env" "$HOME/.voicemode/talk.state"
+    ok "settings deleted (services are still installed: ./main stop)"
+  else ok "kept"; fi
+}
+
+usage() { sed -n 2,9p "$0"; }
+
+case "${1:-}" in
+  add) add ;;
+  install) install ;;
+  remove) remove ;;
+  purge) purge ;;
+  -h|--help|help|"") usage ;;
+  *) usage; exit 1 ;;
+esac
